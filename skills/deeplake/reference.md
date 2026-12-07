@@ -280,7 +280,9 @@ ORDER BY score DESC
 LIMIT 10;
 ```
 
-> **Tip:** For production use, prefer parameterized queries (`$1`) over literals.
+> **Tip:** Through `client.query()` the vector **must** be a literal like this
+> (use `vector_literal()` to render it); a `$1` array parameter arrives as
+> VARCHAR and fails. Scalar/text parameters are fine as `$1`.
 
 ---
 
@@ -297,7 +299,7 @@ LIMIT 10;
 | `JSONB`        | dict/list   | object/array      | jsonb                     | `{"k": "v"}`            |
 | `BINARY`       | bytes       | Buffer/Uint8Array | bytea                     | `b"\x00\x01"`           |
 | `IMAGE`        | bytes       | Buffer/Uint8Array | IMAGE (bytea)             | Image binary data       |
-| `VIDEO`        | bytes       | Buffer/Uint8Array | bytea                     | Video binary data       |
+| `VIDEO`        | bytes or file path | Buffer/Uint8Array | VIDEO (bytea)      | Video binary data       |
 | `EMBEDDING`    | list[float] | number[]          | float4[] (variable length) | `[0.1, 0.2, 0.3]`      |
 | `EMBEDDING(N)` | list[float] | number[]          | EMBEDDING(N) → `embedding(N, float32)` | `[0.1, …]` (exactly N) |
 | `SEGMENT_MASK` | bytes       | Buffer/Uint8Array | SEGMENT_MASK (bytea)      | Segmentation mask data  |
@@ -323,10 +325,13 @@ LIMIT 10;
 > `dimension=`. Prefer `EMBEDDING(N)` whenever you know the dimension —
 > especially when creating a table before loading data.
 >
-> **Unknown type names pass through to PostgreSQL verbatim.** `SMALLINT`,
-> `TEXT[]`, `NUMERIC(10,2)` and friends all work in `schema=`. (Previously
-> anything outside the table above silently became `TEXT`, so
-> `"EMBEDDING(1536)"` produced a text column with no error.)
+> **Unknown type names: `create_table()` vs `ingest()`.** `create_table()`
+> passes names outside the table above to PostgreSQL verbatim, so `SMALLINT`,
+> `TEXT[]`, `NUMERIC(10,2)`, `LINK(IMAGE)` work there. `ingest(schema=...)`
+> still maps every unrecognised name — including `EMBEDDING(1536)` and
+> `LINK(...)` — to `TEXT` with no error. Create the table with `create_table()`
+> first when you need those types. Aliases also accepted: `JSON` (→ jsonb),
+> `INT` (→ bigint), `FLOAT` (→ double precision).
 >
 > **Note:** `FILE` is a schema directive, not a storage type. Columns marked as `FILE` are treated as file paths during ingestion -- the files are processed (chunked, etc.) and the resulting data is stored in generated columns. The `FILE` column itself is not stored in the dataset.
 >
@@ -349,11 +354,12 @@ LIMIT 10;
 - `int` / `number` (integer) -> INT64
 - `float` / `number` (decimal) -> FLOAT64
 - `bytes` / `Buffer` -> BINARY
-- `str` / `string` -> TEXT
+- `str` / `string` -> TEXT (Python: a string starting with `{` or `[` -> JSONB)
 - `list[float]` / `number[]` -> EMBEDDING (size auto-detected)
+- Python `list[list[float]]` / 2-D numpy array -> `float4[][]` (2-D float32 array)
 
 > **`JSONB` columns:** pass `schema={"col": "JSONB"}` explicitly (dict/list values
-> are not inferred as `jsonb`). Querying is subject to the DuckDB dialect split —
+> are not inferred as `jsonb`; only JSON-looking *strings* are, in Python). Querying is subject to the DuckDB dialect split —
 > use `json_*` functions, not the PG `jsonb_*` aliases, and cast when needed:
 > `json_array_length(col::json)`. See [SQL Dialect](#sql-dialect-postgres-wire-duckdb-execution).
 
@@ -886,8 +892,9 @@ c = deeplake.Client(auth_provider='azure')
 c = deeplake.Client(auth_provider='azure')  # AuthError
 ```
 
-The Node/TypeScript `ManagedClient` (`typescript/node/src/client.ts`) enforces
-the same contract:
+Some versions of the Node/TypeScript `ManagedClient` enforce the same contract;
+others honor an explicit `orgId` but never read `ACTIVELOOP_ORG_ID` and do not
+require it in WI mode. The enforcing version:
 
 ```ts
 // WI mode — orgId required, either as option…
@@ -928,7 +935,7 @@ pod's env. Resolution: explicit option → client-machine env var → none.
 
 ```python
 # Python — explicit, or fall back to ACTIVELOOP_AUTH_PROVIDER env on the client.
-client = DeepLakeBackendClient(token=azure_wi_token, auth_provider="azure")
+client = deeplake.Client(token=azure_wi_token, auth_provider="azure", org_id=ORG_ID)
 ```
 
 ```ts
@@ -958,18 +965,18 @@ matching provider end-to-end. Empty/absent hint → server uses the pod's
 
 ---
 
-## Thumbnail Table Schema
+## Thumbnail Columns
 
-When a format declares `image_columns()`, the SDK auto-generates a shared `thumbnails` dataset at `{root_path}/thumbnails` with this schema:
+Thumbnails are stored **inline in the same table**, not in a separate dataset.
+For every IMAGE column `<col>` (from a format's `image_columns()`, an `IMAGE`
+type in `pg_schema()` / the table schema, or an auto-detected `image` column
+holding bytes), ingest adds a column:
 
-| Column        | Type   | Description                                  |
-| ------------- | ------ | -------------------------------------------- |
-| `file_id`     | TEXT   | UUID of the source row (`_id` column value)  |
-| `column_name` | TEXT   | Name of the IMAGE column (e.g. `"image"`)    |
-| `dimension`   | TEXT   | Thumbnail size (e.g. `"32x32"`, `"256x256"`) |
-| `content`     | BINARY | JPEG thumbnail bytes (quality 85)            |
+| Column            | Type  | Description                                       |
+| ----------------- | ----- | ------------------------------------------------- |
+| `<col>_thumbnail` | IMAGE | One JPEG thumbnail per row (quality 85); empty bytes if decoding failed |
 
-**Sizes generated:** 32x32, 64x64, 128x128, 256x256 (aspect-preserving via `Image.thumbnail()` in Python, `sharp.resize({ fit: 'inside' })` in Node.js).
+**Size:** a single 128x128 bounding box, aspect-preserving (`Image.thumbnail()` in Python, `sharp.resize({ fit: 'inside' })` in Node.js). Columns already ending in `_thumbnail` are never thumbnailed again.
 
 ---
 
@@ -1049,7 +1056,7 @@ Reading a typed-column SDK dataset through a BYTEA-domain pg table on a
 pg_deeplake older than 1.13. The typed-bytea fill path (1.13+) emits the
 SDK-decoded sample bytes through the BYTEA wire. Upgrade.
 
-**"Token required" error:**
+**"API key required" (Python) / "Token required" (Node) error:**
 ```bash
 # Set the DEEPLAKE_API_KEY env var, or pass token= to Client()
 export DEEPLAKE_API_KEY="dl_xxx"
