@@ -148,6 +148,15 @@ await client.describeTable("embeddings");   // {col: {type, index}}
 const ds = await client.openTable("embeddings", true);
 ```
 
+> **⚠️ Node API surface depends on the build.** `createTable`, `describeTable`,
+> `dropIndex`, `createIndex(..., { indexType, dimension })`, `openTable(name, readOnly)`,
+> dict-form `index:` and `vectorLiteral` are not in every published version of
+> the `deeplake` npm package. In versions without them, `createIndex(table, column)`
+> takes no options, `openTable(table)` has no
+> read-only flag, and `ingest({ index })` accepts only a `string[]`. If one of
+> these calls is `undefined`, use `client.query()` with raw SQL (`CREATE INDEX …
+> WITH (index_type = '…')`, `DROP INDEX …`) or the Python client.
+
 ---
 
 ## Dependancies and Prerequisite
@@ -208,17 +217,29 @@ client = Client(
     token: str = None,           # API token (falls back to DEEPLAKE_API_KEY env var)
     workspace_id: str = "default",  # Target workspace (default: "default")
     api_url: str = None,         # API URL (default: https://api.deeplake.ai)
+    auth_provider: str = None,   # Workload-identity hint: "azure" | "aws" | "gcp" | "activeloop"
+                                 #   (falls back to ACTIVELOOP_AUTH_PROVIDER env). With "azure"
+                                 #   and no token, a token is auto-minted via azure-identity.
     org_id: str = None,          # Target org UUID. REQUIRED when the token's embedded
                                  #   org differs from the org you want to act in (see below).
+    audience: str = None,        # WI token scope (default https://management.azure.com/.default,
+                                 #   or DEEPLAKE_AZURE_AUDIENCE env)
 )
 ```
+
+`AsyncClient` (`from deeplake import AsyncClient` or `deeplake.managed`) takes the
+same arguments; all its I/O methods are `async`. Differences: its
+`ingest()` has no `pdf_dpi`, its `query()` has no `timeout` (fixed 60s), and its
+`open_table()` returns the raw dataset (not the auto-refreshing `ManagedDataset`).
 
 > **Cross-org calls — `org_id=` is easy to miss.** An API token embeds a **single**
 > `org_id` claim, even for a user who belongs to many orgs. Every request the SDK
 > makes is scoped to an org; if you omit `org_id`, that scope silently defaults to
 > the **token's** embedded org — not necessarily the one you intended. Whenever the
-> token-org ≠ the target-org, pass `org_id=` (Python/JS kwarg) or set
-> `ACTIVELOOP_ORG_ID`; the SDK forwards it as the `X-Activeloop-Org-Id` HTTP header.
+> token-org ≠ the target-org, pass `org_id=` (Python) / `orgId` (JS option); the SDK
+> forwards it as the `X-Activeloop-Org-Id` HTTP header. (The `ACTIVELOOP_ORG_ID`
+> env var is only read by the client when `auth_provider` is a workload-identity
+> provider; with a normal API token, pass the kwarg.)
 > The server only honors that exact header — other org-ish header names
 > (e.g. `X-Org-Id`) are ignored, so a wrong/missing value creates resources in the
 > token's org **with no error**. Map an org **name → UUID** via `GET /me` (returns
@@ -236,19 +257,22 @@ const client = new ManagedClient({
     token: string,               // API token (required)
     workspaceId?: string,        // Target workspace (default: "default")
     apiUrl?: string,             // API URL (default: https://api.deeplake.ai)
+    orgId?: string,              // Target org UUID (see cross-org note above)
+    authProvider?: string,       // WI hint; falls back to ACTIVELOOP_AUTH_PROVIDER env
 });
 ```
 
 **Token:** Create API tokens from the Deeplake platform at `https://app.deeplake.ai/<org_name>/workspace/<workspace>/apitoken`. The token is a JWT with `org_id` embedded. Falls back to the `DEEPLAKE_API_KEY` environment variable (Python only).
 
-**Backend endpoint:** The client sets the C++ backend endpoint to `api_url` before each dataset open (not on initialization) so that `al://` path resolution (credential fetching) goes through deeplake-api instead of the legacy controlplane. This avoids global state clobbering when multiple clients use different API URLs. Python: `deeplake.client.endpoint = api_url`. Node.js: `deeplakeSetEndpoint(apiUrl)`.
+**Backend endpoint:** The client sets the C++ backend endpoint to `api_url` before each dataset open (not on initialization) so that `al://` path resolution (credential fetching) goes through deeplake-api instead of the legacy controlplane. This avoids global state clobbering when multiple clients use different API URLs. Python: `deeplake.client.endpoint = api_url`. Node.js: `deeplakeSetEndpointAndOpen(apiUrl, …)` (atomic set + open).
 
 **Connection lifecycle:**
 ```python
-# Python: just create and use -- no connection to manage
-client = Client()
-client.ingest("table", {"path": ["file.txt"]}, schema={"path": "FILE"})
-# No close() method -- client is stateless (REST API calls only)
+# Python: no DB connection to manage (REST API calls only). The client caches
+# open dataset handles per table; close() releases them, and Client is a
+# context manager.
+with Client() as client:
+    client.ingest("table", {"path": ["file.txt"]}, schema={"path": "FILE"})
 ```
 
 ---
@@ -270,9 +294,12 @@ result = client.ingest(
                                         #   e.g. CocoPanoptic(images_dir=..., ...)
     schema: dict[str, str] = None,      # Schema override {col: type}
                                         #   Use "FILE" for columns containing file paths
+                                        #   "VIDEO" cols take file paths or bytes, stored as-is
                                         #   See reference.md for all type names
-    index: list[str] = None,            # Columns to create deeplake_index on after ingestion.
+    index: list[str] | dict = None,     # Columns to create deeplake_index on after ingestion.
                                         #   Use for EMBEDDING (vector search) and TEXT (BM25) columns.
+                                        #   List or dict form (see "Index Creation"). Failures
+                                        #   are logged, not raised (rows are already committed).
     on_progress: Callable = None,       # Progress callback(rows_written, total)
     chunk_size: int = 1000,             # Text chunk size (chars)
     chunk_overlap: int = 200,           # Text chunk overlap (chars)
@@ -290,6 +317,7 @@ const result = await client.ingest(
         format?: Format,                            // Format object with normalize()
         schema?: Record<string, string>,            // Schema override
         index?: string[],                           // Columns to create deeplake_index on
+                                                    //   (dict form not in every npm version)
         onProgress?: (processed, total) => void,    // Progress callback
         chunkSize?: number,                         // Text chunk size (default 1000)
         chunkOverlap?: number,                      // Text chunk overlap (default 200)
@@ -300,6 +328,8 @@ const result = await client.ingest(
 **Table existence:** If `table_name` already exists, `ingest()` appends data to the existing table — it does NOT drop and recreate it. To replace an existing table, call `client.drop_table(table_name)` first. The PG table schema must be compatible with the new data being appended.
 
 **Returns:** `{"table_name": "videos", "row_count": 150, "dataset_path": "al://workspace_id/videos"}`
+(Node: `{ tableName, rowCount, datasetPath }`). If the write fails and this call
+created the table, the SDK drops it again (best effort) before re-raising.
 
 > **⚠️ Always check `row_count` against what you sent.** `ingest()` returning
 > without raising is **not** proof the rows committed. During backend
@@ -314,7 +344,7 @@ const result = await client.ingest(
 
 **Both `data` and `format`:** If both are provided, `format` takes precedence and `data` is ignored. If neither is provided, an `IngestError` is raised.
 
-**Thumbnails:** When a format object declares `image_columns()` (columns with pg_schema type `"IMAGE"`), thumbnails are auto-generated at 4 sizes (32x32, 64x64, 128x128, 256x256) and stored in a shared `thumbnails` dataset at `{root_path}/thumbnails`. Requires Pillow (Python) or sharp (Node.js).
+**Thumbnails:** For each IMAGE column (from a format's `image_columns()`, a `pg_schema()`/schema type `"IMAGE"`, or an auto-detected `image` column of bytes), the SDK adds an inline `{col}_thumbnail` column (IMAGE type) to the **same table**: one 128x128 (aspect-preserving) JPEG, quality 85, per row. Rows that fail to decode get empty bytes. Requires Pillow (Python) or sharp (Node.js); without it, thumbnails are skipped.
 
 ### Chunking Strategy by File Type
 
@@ -373,7 +403,10 @@ client.ingest("docs", {"path": pdf_files}, schema={"path": "FILE"}, on_progress=
 Open a managed table as a `deeplake.Dataset` for direct access -- bypasses PostgreSQL and returns the native dataset object with built-in ML framework integration.
 
 ```python
-ds = client.open_table(table_name: str, read_only: bool = False) -> deeplake.Dataset
+ds = client.open_table(table_name: str, read_only: bool = False) -> ManagedDataset
+# ManagedDataset wraps deeplake.Dataset / ReadOnlyDataset, forwards every
+# attribute, and calls refresh() before query()/prepare_query()/explain_query()
+# so queries see rows committed by other writers.
 ```
 
 ```typescript
@@ -552,7 +585,7 @@ tables = client.list_tables() -> list[str]
 client.drop_table(table_name: str, if_exists: bool = True) -> None
 client.create_table(table_name: str, schema: dict, *,
                     index=None, if_not_exists: bool = True) -> dict
-client.create_index(table_name: str, column: str, *,
+client.create_index(table_name: str, column: str,
                     index_type: str = None, dimension: int = None) -> None
 client.drop_index(table_name: str, column: str, if_exists: bool = True) -> None
 client.describe_table(table_name: str) -> dict
@@ -569,6 +602,12 @@ await client.createIndex(tableName: string, column: string,
 await client.dropIndex(tableName: string, column: string, ifExists?: boolean);
 await client.describeTable(tableName: string);
 ```
+
+Other public helpers: Python `deeplake.managed` exports `vector_literal(vec, cast="FLOAT4[]")`,
+`parse_summary(text)`, `normalize_index_type(name)`, `INDEX_TYPES` and
+`DEFAULT_INDEX_TYPE_BY_KIND`. The Node `ManagedClient` also reads/writes rows
+directly (no SQL): `getNumRows`, `getField`, `getRow`, `getColumnData`,
+`setField`, `setRow`, `getSampleByRef`.
 
 ### Creating a Table
 
@@ -600,9 +639,12 @@ result = client.create_table("docs", {
 > `EMBEDDING(1536)` the column comes back as `embedding(1536, clustered)`,
 > matching a real vector dataset.
 >
-> Any type name the map doesn't recognise is now passed through to PostgreSQL
-> verbatim, so `SMALLINT`, `TEXT[]`, or `LINK(IMAGE)` all work — and a typo
-> surfaces as a server error instead of silently becoming a `TEXT` column.
+> In `create_table()`, any type name the map doesn't recognise is passed through
+> to PostgreSQL verbatim, so `SMALLINT`, `TEXT[]`, or `LINK(IMAGE)` all work — and
+> a typo surfaces as a server error instead of silently becoming a `TEXT` column.
+> **`ingest(schema=...)` does not do this yet:** there, any name outside the type
+> table — including `EMBEDDING(1536)` and `LINK(...)` — still becomes `TEXT`. To
+> get such a column, `create_table()` first, then `ingest()` into it.
 
 > **`EMBEDDING(N)` already carries a `clustered` index.** Declaring the column
 > is enough — `describe_table` reports `embedding(N, clustered)` with
@@ -856,7 +898,8 @@ import {
 
 | Error                                      | Cause                     | Solution                                                    |
 | ------------------------------------------ | ------------------------- | ----------------------------------------------------------- |
-| `AuthError: Token required`                | No token provided         | Pass `token=` to Client() or set `DEEPLAKE_API_KEY` env var |
+| `AuthError: API key required` (Python) / `Token required` (Node) | No token provided | Pass `token=` to Client() or set `DEEPLAKE_API_KEY` env var (Python only) |
+| `AuthError: org_id required when auth_provider=...` | WI mode without org | Pass `org_id=` or set `ACTIVELOOP_ORG_ID` |
 | `AuthError: Token does not contain org_id` | Token missing OrgID claim | Ensure token has OrgID claim or API `/me` is accessible     |
 | `IngestError: File not found`              | Invalid file path         | Check file exists at given path                             |
 | `TableError: table creation failed`        | API table creation failed | Check API server is running and workspace is accessible     |
@@ -1106,7 +1149,7 @@ User wants to train / iterate over data
 Operation failed with error
 |
 |-- AuthError?
-|   |-- "Token required" -> Set DEEPLAKE_API_KEY env var or pass token= to Client()
+|   |-- "API key required" / "Token required" -> Set DEEPLAKE_API_KEY env var or pass token= to Client()
 |   |-- "Token does not contain org_id" -> Ensure token has OrgID claim
 |   `-- "Token expired" -> Get new token
 |
@@ -1138,7 +1181,11 @@ Operation failed with error
 |   `-- Valid: inverted_index, bm25, exact_text, clustered,
 |      clustered_quantized, pooled_quantized, unique
 |
-|-- Skeleton table's column came back as TEXT instead of a vector?
+|-- Column came back as TEXT instead of a vector?
+|   `-- "EMBEDDING(1536)" was passed via ingest(schema=), which maps names it
+|      doesn't know to TEXT. Declare it with create_table() first, then ingest.
+|
+|-- Skeleton table's vector column is a variable-length float4[] with no dimension?
 |   `-- Schema said "EMBEDDING" (no dimension). Use "EMBEDDING(1536)".
 |
 |-- ReadOnlyDatasetModificationError / AttributeError on append?

@@ -30,7 +30,17 @@ class Format(ABC):
         Default: auto-detect from pg_schema() -- columns with type "IMAGE".
         """
         return [col for col, t in self.pg_schema().items() if t == "IMAGE"]
+
+    def post_ingest(self, client, table_name: str) -> None:
+        """Hook run after all rows are committed (e.g. write CLASS_LABEL
+        class_names metadata). Default: no-op. Failures are logged, not raised."""
+        return None
 ```
+
+Python `ingest()` also honors these optional members when present (duck-typed,
+not on the base class): `deeplake_types()` → `{col: deeplake.types.X}` (highest
+priority column types), `pg_exclude_columns()` → columns to leave out of the PG
+table, and a `flush_every` attribute (rows buffered per `append`, default 200).
 
 ### Node.js / TypeScript
 
@@ -53,6 +63,7 @@ interface Format {
 | `schema()`        | No       | Declare deeplake storage types (e.g. `"BINARY"`)  |
 | `pg_schema()`     | No       | Declare PG domain types (e.g. `"IMAGE"`)          |
 | `image_columns()` | No       | List IMAGE columns for thumbnail auto-generation  |
+| `post_ingest()`   | No       | Python only: hook after commit (column metadata)  |
 
 ---
 
@@ -65,9 +76,10 @@ Column types are inferred automatically from Python/JS values when no schema hin
 | `bool`        | `boolean`           | BOOL                 |
 | `int`         | `number` (integer)  | INT64                |
 | `float`       | `number` (decimal)  | FLOAT64              |
-| `str`         | `string`            | TEXT                 |
+| `str`         | `string`            | TEXT (Python: JSONB if it starts with `{` or `[`) |
 | `bytes`       | `Buffer/Uint8Array` | BINARY               |
 | `list[float]` | `number[]`          | EMBEDDING            |
+| `list[list[float]]` / 2-D `ndarray` | —  | 2-D float32 array (`float4[][]`) |
 
 ---
 
@@ -144,12 +156,12 @@ client.ingest("labeled_images", format=CsvWithImages(
 
 ## Thumbnail Auto-Generation
 
-When a format's `image_columns()` returns column names (default: columns with `pg_schema()` type `"IMAGE"`), the SDK automatically generates thumbnails after ingestion:
+When a format's `image_columns()` returns column names (default: columns with `pg_schema()` type `"IMAGE"`), the SDK generates thumbnails while writing each buffer:
 
-- **Sizes:** 32x32, 64x64, 128x128, 256x256 (aspect-preserving)
+- **Size:** one 128x128 box (aspect-preserving)
 - **Format:** JPEG, quality 85
-- **Storage:** Shared `thumbnails` dataset at `{root_path}/thumbnails` with columns: `file_id`, `column_name`, `dimension`, `content`
-- **Requires:** Pillow (Python) or sharp (Node.js)
+- **Storage:** inline `{col}_thumbnail` column (IMAGE type) in the same table
+- **Requires:** Pillow (Python) or sharp (Node.js); skipped if missing
 
 Override `image_columns()` to customize which columns get thumbnails:
 
@@ -256,7 +268,8 @@ await client.ingest("panoptic", null, {
 | `filename`      | str            | Original image filename        |
 | `mask_filename` | str            | Panoptic mask PNG filename     |
 | `segments_info` | str (JSON)     | Per-segment category/area info |
-| `categories`    | str (JSON)     | Category definitions           |
+| `panoptic/categories` | CLASS_LABEL[] | **Python:** per-segment class indices; class names are in column metadata (written by `post_ingest`) |
+| `categories`    | str (JSON)     | **Node.js only:** category definitions (same on every row) |
 
 **Note:** No external dependencies for CocoPanoptic -- uses only stdlib/built-in JSON and file I/O.
 
@@ -289,10 +302,30 @@ await client.ingest("coco_train", null, {
 - `annotations_dir` / `annotationsDir` -- Directory containing annotation JSONs (optional, defaults to `<images_dir>/../annotations`)
 - `instances_json` / `instancesJson` -- Explicit instances JSON path (optional, auto-detected from split name)
 - `captions_json` / `captionsJson` -- Explicit captions JSON path (optional, `False`/`false` to skip)
+- `stuff_json`, `keypoints_json` -- **Python only.** Stuff / person-keypoint JSON paths (auto-detected, `False` to skip)
 - `batch_size` / `batchSize` -- Images per batch (default 100)
 - `max_images` / `maxImages` -- Limit number of images (optional)
+- Python: everything after `annotations_dir` is keyword-only.
 
-**Generated columns:**
+**Generated columns (Python `Coco`):** the Python and Node.js formats produce
+**different columns**.
+
+| Column        | Type          | Description                                         |
+| ------------- | ------------- | --------------------------------------------------- |
+| `images`      | IMAGE         | Source image file bytes (note: plural); thumbnails go to `images_thumbnail` |
+| `mask`        | SEGMENT_MASK  | Instance segmentation mask PNG (category per pixel) |
+| `boxes`       | BOUNDING_BOX  | `[x, y, w, h]` per annotation                       |
+| `categories`  | CLASS_LABEL[] | Class index per annotation; names in column metadata (`post_ingest`) |
+| `annotations` | JSON str      | Annotation dicts (bbox, category_id, area, iscrowd) |
+| `areas`, `iscrowds` | JSON str | Per-annotation area / is-crowd values            |
+| `num_objects` | int           | Number of instance annotations                      |
+| `images_meta` | JSON str      | COCO image record (file_name, width, height, id, …) |
+| `captions`    | JSON str      | Caption strings (only if a captions file is found)  |
+| `stuff/*`, `pose/*` | various | Stuff (`mask`, `boxes`, `categories`, `areas`, `iscrowds`) and keypoint (`keypoints`, `boxes`, `categories`) columns, when those files exist |
+
+JSON-string columns are inferred as JSONB (they start with `{` / `[`).
+
+**Generated columns (Node.js `Coco`):**
 | Column          | Type           | Description                                       |
 | --------------- | -------------- | ------------------------------------------------- |
 | `coco_image_id` | int            | COCO image ID                                     |

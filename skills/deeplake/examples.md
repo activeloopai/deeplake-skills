@@ -128,7 +128,9 @@ rows = client.query("""
 
 import json
 for row in rows:
-    segments = json.loads(row["segments_info"])
+    segments = row["segments_info"]  # inferred as JSONB; may arrive parsed or as a string
+    if isinstance(segments, str):
+        segments = json.loads(segments)
     print(f"Image {row['filename']}: {len(segments)} segments")
 ```
 
@@ -147,9 +149,10 @@ result = client.ingest("coco_val", format=Coco(
 ))
 print(f"Ingested {result['row_count']} images")
 
-# Query for images with many objects
+# Query for images with many objects. The Python Coco format has no
+# coco_image_id / filename columns — image metadata is in images_meta (JSON).
 rows = client.query("""
-    SELECT coco_image_id, filename, num_objects, captions
+    SELECT images_meta, num_objects, captions
     FROM coco_val
     WHERE num_objects > 10
     ORDER BY num_objects DESC
@@ -157,9 +160,12 @@ rows = client.query("""
 """)
 
 import json
+def as_json(v):  # JSONB may come back parsed or as a string
+    return json.loads(v) if isinstance(v, str) else v
+
 for row in rows:
-    caps = json.loads(row["captions"])
-    print(f"Image {row['filename']}: {row['num_objects']} objects, captions: {caps}")
+    meta, caps = as_json(row["images_meta"]), as_json(row["captions"])
+    print(f"Image {meta['file_name']}: {row['num_objects']} objects, captions: {caps}")
 ```
 
 ### Workflow 7: Ingest LeRobot Robotics Dataset and Connect to Training (Python)
@@ -310,6 +316,8 @@ await client.ingest("embeddings", {
 
 // Vector similarity search — through client.query() the vector must be
 // inlined; the REST API serializes an array parameter to a string.
+// vectorLiteral is not exported by every version of the 'deeplake' package;
+// if yours lacks it, inline `ARRAY[${queryEmb.join(',')}]::FLOAT4[]`.
 import { vectorLiteral } from 'deeplake';
 
 const queryEmb = [0.15, 0.25, 0.35];
@@ -434,7 +442,8 @@ client.drop_index(TARGET, "id")
 client.create_index(TARGET, "id", index_type="inverted_index")
 ```
 
-**Node.js equivalent:**
+**Node.js equivalent** (needs a build with `describeTable` / `createTable` —
+see the Node API-surface note in SKILL.md):
 
 ```typescript
 const src = await client.describeTable(SOURCE);
@@ -488,7 +497,8 @@ ds_rw.commit()
 ```
 
 ```typescript
-// Node.js — second argument is readOnly
+// Node.js — second argument is readOnly (some 'deeplake' npm versions have
+// openTable(name) only, always read/write)
 const ds = await client.openTable("training_data", true);
 ```
 
@@ -530,7 +540,7 @@ client.ingest("photos", {
 
 ```python
 client.ingest("manuals", {"path": ["manual.pdf"]}, schema={"path": "FILE"})
-# Each page rendered at 300 DPI as PNG
+# Each page rendered at 150 DPI as PNG (pdf_dpi=300 for sharper, ~3.5x slower)
 # Columns: id, file_id, page_index, image (binary), text (extracted)
 ```
 
@@ -583,8 +593,9 @@ client.ingest("panoptic", format=CocoPanoptic(
 ))
 # Each image becomes one row with columns:
 # coco_image_id (int), image (IMAGE), mask (SEGMENT_MASK), width (int), height (int),
-# filename (str), mask_filename (str), segments_info (JSON str), categories (JSON str)
-# Thumbnails auto-generated for IMAGE columns at 32x32, 64x64, 128x128, 256x256
+# filename (str), mask_filename (str), segments_info (JSON str),
+# panoptic/categories (CLASS_LABEL[], class names in column metadata)
+# Plus image_thumbnail: inline 128x128 JPEG thumbnail of each image
 ```
 
 ### Ingest COCO Detection/Captions Data (format object)
@@ -596,9 +607,10 @@ client.ingest("coco_train", format=Coco(
     images_dir="coco/train2017",
     annotations_dir="coco/annotations",
 ))
-# Each image becomes one row with columns:
-# coco_image_id (int), image (IMAGE), mask (SEGMENT_MASK), width (int), height (int),
-# filename (str), captions (JSON str), annotations (JSON str),
-# categories (JSON str), num_objects (int)
+# Each image becomes one row with columns (Python; Node.js differs, see formats.md):
+# images (IMAGE), images_thumbnail, mask (SEGMENT_MASK), boxes (BOUNDING_BOX),
+# categories (CLASS_LABEL[]), annotations / areas / iscrowds (JSON),
+# num_objects (int), images_meta (JSON), captions (JSON, if captions file found),
+# plus stuff/* and pose/* columns when those annotation files exist
 # Requires: pycocotools, Pillow, numpy
 ```
